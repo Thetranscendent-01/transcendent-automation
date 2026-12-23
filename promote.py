@@ -20,7 +20,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 BLOGGER_RSS = "https://thetranscendent-official.blogspot.com/feeds/posts/default?alt=rss"
+BLOGGER_JSON_URL = "https://thetranscendent-official.blogspot.com/feeds/posts/default?alt=json&max-results=50"
 YOUTUBE_RSS = "https://www.youtube.com/feeds/videos.xml?channel_id=UCtrv7j7JKqOh1Wg_J-HD2pQ"
+YOUTUBE_LONG_RSS = "https://www.youtube.com/feeds/videos.xml?playlist_id=UULFtrv7j7JKqOh1Wg_J-HD2pQ"
+YOUTUBE_SHORTS_RSS = "https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHtrv7j7JKqOh1Wg_J-HD2pQ"
 MAIN_SITE = "https://thetranscendent.org"
 BLOG_SITE = "https://thetranscendent-official.blogspot.com"
 YOUTUBE_CHANNEL = "https://www.youtube.com/@theTranscendent-official"
@@ -32,6 +35,8 @@ DAILY_PACK_FILE = BASE_DIR / "daily_pack.md"
 INDEX_HTML_FILE = BASE_DIR / "index.html"
 FEED_XML_FILE = BASE_DIR / "feed.xml"
 SITEMAP_XML_FILE = BASE_DIR / "sitemap.xml"
+FEEDS_JSON_FILE = BASE_DIR / "feeds.json"
+YOUTUBE_JSON_FILE = BASE_DIR / "youtube.json"
 
 USER_AGENT = "TheTranscendentBot/1.0 (+https://thetranscendent.org/)"
 
@@ -110,7 +115,7 @@ def parse_blogger_rss(xml_text: str, limit: int = 12) -> list[dict]:
     return items
 
 
-def parse_youtube_rss(xml_text: str, limit: int = 12) -> list[dict]:
+def parse_youtube_rss(xml_text: str, limit: int = 15, force_short: bool | None = None) -> list[dict]:
     ns = {
         "atom": "http://www.w3.org/2005/Atom",
         "yt": "http://www.youtube.com/xml/schemas/2015",
@@ -120,20 +125,89 @@ def parse_youtube_rss(xml_text: str, limit: int = 12) -> list[dict]:
     items = []
     for entry in root.findall("atom:entry", ns)[:limit]:
         title = entry.findtext("atom:title", "", ns).strip()
+        vid_id = entry.findtext("yt:videoId", "", ns).strip()
         link_el = entry.find("atom:link[@rel='alternate']", ns)
         link = link_el.attrib.get("href", "") if link_el is not None else ""
+        if not vid_id and link:
+            m = re.search(r"(?:[?&]v=|/shorts/)([A-Za-z0-9_-]{6,})", link)
+            if m:
+                vid_id = m.group(1)
         published = entry.findtext("atom:published", "", ns).strip()
         desc_el = entry.find("media:group/media:description", ns)
         desc = clean_html(desc_el.text if desc_el is not None and desc_el.text else "")
+        is_short = (
+            force_short
+            if force_short is not None
+            else ("/shorts/" in link or "#short" in title.lower())
+        )
+        canonical_url = (
+            f"https://www.youtube.com/shorts/{vid_id}"
+            if (is_short and vid_id)
+            else (f"https://www.youtube.com/watch?v={vid_id}" if vid_id else link)
+        )
         items.append({
             "source": "youtube",
+            "id": vid_id,
+            "title": title,
+            "clean_title": clean_title(title),
+            "url": canonical_url,
+            "path": canonical_url,
+            "embed_url": f"https://www.youtube.com/embed/{vid_id}" if vid_id else "",
+            "featured_image": f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else "",
+            "published": published,
+            "date": published,
+            "summary": desc[:240].rsplit(" ", 1)[0] + "..." if len(desc) > 240 else desc,
+            "excerpt": desc[:160].rsplit(" ", 1)[0] + "..." if len(desc) > 160 else desc,
+            "is_short": is_short,
+            "badge": "YouTube • Short" if is_short else "YouTube • Video",
+            "is_external": True,
+        })
+    return items
+
+
+def parse_blogger_json(raw_json: str, limit: int = 50) -> list[dict]:
+    data = json.loads(raw_json)
+    entries = data.get("feed", {}).get("entry", []) or []
+    posts = []
+    for e in entries[:limit]:
+        title = (e.get("title", {}).get("$t") or "").strip()
+        link = next(
+            (l.get("href", "") for l in e.get("link", []) if l.get("rel") == "alternate"),
+            BLOG_SITE,
+        )
+        raw_thumb = (e.get("media$thumbnail", {}) or {}).get("url", "")
+        thumb = (
+            raw_thumb.replace("/default.jpg", "/hqdefault.jpg")
+            .replace("/s72-c/", "/w640-h360-p/")
+            .replace("/s72-w", "/w640-h360-p-w")
+        )
+        if not thumb:
+            content_raw = (e.get("content", {}) or {}).get("$t") or ""
+            m_img = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', content_raw, flags=re.I)
+            if m_img:
+                thumb = m_img.group(1)
+        if not thumb:
+            thumb = f"{MAIN_SITE}/assets/images/4391cb03ba6b_YouTube-Channel-Art-multicolor-the-Trans.jpg"
+        content = (e.get("content", {}) or {}).get("$t") or (e.get("summary", {}) or {}).get("$t", "")
+        clean_desc = clean_html(content)
+        pub = (e.get("published", {}) or {}).get("$t", "")
+        cats = [c.get("term", "") for c in (e.get("category") or []) if c.get("term")]
+        posts.append({
+            "source": "blogger",
             "title": title,
             "clean_title": clean_title(title),
             "url": link,
-            "published": published,
-            "summary": desc[:240].rsplit(" ", 1)[0] + "..." if len(desc) > 240 else desc,
+            "path": link,
+            "featured_image": thumb,
+            "published": pub,
+            "date": pub,
+            "summary": clean_desc[:280].rsplit(" ", 1)[0] + "..." if len(clean_desc) > 280 else clean_desc,
+            "excerpt": clean_desc[:150].rsplit(" ", 1)[0] + "..." if len(clean_desc) > 150 else clean_desc,
+            "categories": cats,
+            "is_external": True,
+            "badge": "News • Blogger",
         })
-    return items
+    return posts
 
 
 def load_state() -> dict:
@@ -728,25 +802,79 @@ def main() -> int:
     processed = set(state.get("processed_urls", []))
 
     blogger_items: list[dict] = []
+    blogger_rich: list[dict] = []
     youtube_items: list[dict] = []
+    youtube_long: list[dict] = []
+    youtube_shorts: list[dict] = []
 
     try:
-        blogger_xml = fetch_url(BLOGGER_RSS)
-        blogger_items = parse_blogger_rss(blogger_xml, limit=12)
+        blogger_raw_json = fetch_url(BLOGGER_JSON_URL)
+        blogger_rich = parse_blogger_json(blogger_raw_json, limit=50)
+        blogger_items = blogger_rich[:12]
     except Exception as e:
-        print(f"[WARN] Failed to fetch Blogger RSS: {e}")
+        print(f"[WARN] Failed to fetch Blogger JSON: {e}")
+
+    if not blogger_items:
+        try:
+            blogger_xml = fetch_url(BLOGGER_RSS)
+            blogger_items = parse_blogger_rss(blogger_xml, limit=12)
+            blogger_rich = blogger_items
+        except Exception as e:
+            print(f"[WARN] Failed to fetch Blogger RSS: {e}")
+
+    try:
+        yt_long_xml = fetch_url(YOUTUBE_LONG_RSS)
+        youtube_long = parse_youtube_rss(yt_long_xml, limit=15, force_short=False)
+    except Exception as e:
+        print(f"[WARN] Failed to fetch YouTube Long-Form RSS: {e}")
+
+    try:
+        yt_shorts_xml = fetch_url(YOUTUBE_SHORTS_RSS)
+        youtube_shorts = parse_youtube_rss(yt_shorts_xml, limit=15, force_short=True)
+    except Exception as e:
+        print(f"[WARN] Failed to fetch YouTube Shorts RSS: {e}")
 
     try:
         yt_xml = fetch_url(YOUTUBE_RSS)
-        youtube_items = parse_youtube_rss(yt_xml, limit=12)
+        youtube_items = parse_youtube_rss(yt_xml, limit=15)
     except Exception as e:
         print(f"[WARN] Failed to fetch YouTube RSS: {e}")
 
-    all_items: list[dict] = blogger_items[:6] + youtube_items[:6]
-    syndication_items: list[dict] = blogger_items + youtube_items
+    # Merge Long-Form + Shorts + Channel + historical youtube.json archive (up to 100 unique videos)
+    existing_yt: list[dict] = []
+    if YOUTUBE_JSON_FILE.exists():
+        try:
+            existing_yt = json.loads(YOUTUBE_JSON_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            existing_yt = []
+
+    yt_by_id: dict[str, dict] = {}
+    for item in existing_yt:
+        vid = (item.get("id") or "").strip()
+        if vid:
+            yt_by_id[vid] = item
+    for item in youtube_items + youtube_shorts + youtube_long:
+        vid = (item.get("id") or "").strip()
+        if vid:
+            yt_by_id[vid] = item
+
+    merged_youtube = sorted(
+        yt_by_id.values(),
+        key=lambda x: x.get("date") or x.get("published") or "",
+        reverse=True,
+    )[:100]
+
+    merged_long = [v for v in merged_youtube if not v.get("is_short")]
+    merged_shorts = [v for v in merged_youtube if v.get("is_short")]
+
+    if not youtube_items:
+        youtube_items = merged_youtube[:12]
+
+    all_items: list[dict] = blogger_items[:6] + (merged_long[:6] or youtube_items[:6])
+    syndication_items: list[dict] = blogger_items + (merged_long[:12] or youtube_items[:12])
 
     new_items = [it for it in all_items if it["url"] and it["url"] not in processed]
-    print(f"Fetched {len(syndication_items)} total feed items; {len(new_items)} new items.")
+    print(f"Fetched {len(syndication_items)} total feed items ({len(merged_long)} long videos, {len(merged_shorts)} shorts, {len(blogger_rich)} blog posts); {len(new_items)} new items.")
 
     for item in new_items:
         wh = dispatch_webhook(item)
@@ -767,11 +895,23 @@ def main() -> int:
         DAILY_PACK_FILE.write_text(format_markdown_pack(pack_items, run_time), encoding="utf-8")
         print(f"Updated {DAILY_PACK_FILE} with {len(pack_items)} items.")
 
+    if merged_youtube:
+        YOUTUBE_JSON_FILE.write_text(json.dumps(merged_youtube, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if merged_youtube or blogger_rich:
+        feeds_payload = {
+            "updated_at": now_iso,
+            "youtube_long": merged_long,
+            "youtube_shorts": merged_shorts,
+            "youtube": merged_youtube,
+            "blogger": blogger_rich,
+        }
+        FEEDS_JSON_FILE.write_text(json.dumps(feeds_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
     if syndication_items:
-        INDEX_HTML_FILE.write_text(generate_index_html(blogger_items, youtube_items, run_time), encoding="utf-8")
+        INDEX_HTML_FILE.write_text(generate_index_html(blogger_items, merged_long[:12] or youtube_items, run_time), encoding="utf-8")
         FEED_XML_FILE.write_text(generate_feed_xml(syndication_items, now_iso), encoding="utf-8")
         SITEMAP_XML_FILE.write_text(generate_sitemap_xml(syndication_items, now_date), encoding="utf-8")
-        print("Updated GitHub Pages SEO syndication files: index.html, feed.xml, sitemap.xml")
+        print("Updated GitHub Pages SEO syndication files: index.html, feed.xml, sitemap.xml, feeds.json, youtube.json")
 
     if new_items or syndication_items:
         idx_res = ping_indexnow([it["url"] for it in new_items])
